@@ -30,7 +30,9 @@ import os
 import cv2
 
 from rules import (CONTACT_RULES, CONTACT_BOUNDARY_ABOVE_NOSE,
-                   CONTACT_BALL_NEAR_HEAD)
+                   CONTACT_BOX_BEHIND, CONTACT_BOX_FRONT, CONTACT_BOX_ABOVE,
+                   CONTACT_BOX_BELOW, BALL_TOUCH_DISTANCE, BALL_RELEASE_DISTANCE,
+                   FOLLOW_THROUGH_SECONDS)
 
 
 # How many frames after contact to look for the follow-through
@@ -44,20 +46,6 @@ FOLLOW_THROUGH_FRAMES = 30
 # ---------------------------------------------------------------
 
 CHECK_INFO = {
-    "hands_level_torso_lengths": {
-        "name": "Hands level",
-        "unit": "torso lengths",
-        "pass": "Both hands are at the same height. Nice.",
-        "low": "Bring both hands to the same height.",
-        "high": "Bring both hands to the same height.",
-    },
-    "hands_forward_torso_lengths": {
-        "name": "Hands forward",
-        "unit": "torso lengths",
-        "pass": "Good, your hands are out in front of your forehead.",
-        "low": "Reach your hands a little more in front of your forehead.",
-        "high": "Your hands are too far out in front. Get under the ball more.",
-    },
     "hands_above_head_torso_lengths": {
         "name": "Hand height at contact",
         "unit": "torso lengths",
@@ -65,26 +53,12 @@ CHECK_INFO = {
         "low": "Get your hands higher, just above your forehead.",
         "high": "Your hands are too high. Meet the ball at your forehead, not at full reach.",
     },
-    "contact_to_face_torso_lengths": {
-        "name": "Contact distance from face",
+    "contact_in_front_torso_lengths": {
+        "name": "Contact in front",
         "unit": "torso lengths",
-        "pass": "Good spacing between the ball and your face.",
-        "low": "The ball is too close to your face. Give yourself a little space.",
-        "high": "The ball is too far from your face. Move your feet to get under it.",
-    },
-    "contact_angle_deg": {
-        "name": "Contact angle",
-        "unit": "deg",
-        "pass": "The ball is above you at contact. Good positioning.",
-        "low": "The ball is above you at contact. Good positioning.",
-        "high": "Get your body under the ball so it's more above you.",
-    },
-    "follow_through_above_head_torso_lengths": {
-        "name": "Follow-through",
-        "unit": "torso lengths",
-        "pass": "Good follow-through, your hands finish above your head.",
-        "low": "Extend your arms up through the ball after you release it.",
-        "high": "Extend your arms up through the ball after you release it.",
+        "pass": "Good, you take the ball just in front of your forehead.",
+        "low": "The ball is too much on top of you. Take it a little more in front of your forehead.",
+        "high": "The ball is too far in front. Move your feet to get under it.",
     },
 }
 
@@ -221,74 +195,108 @@ def facing_direction(body):
     return 1 if body["nose"][0] >= ear_x else -1
 
 
-def ball_near_head(ball, body):
-    """Is the ball within CONTACT_BALL_NEAR_HEAD torso lengths sideways of the head?"""
-    return abs(ball[0] - body["nose"][0]) <= CONTACT_BALL_NEAR_HEAD * torso_length(body)
+def contact_box(body):
+    """(left, top, right, bottom) of the contact zone around the forehead, in pixels."""
+    torso = torso_length(body)
+    nose_x, nose_y = body["nose"]
+    front = nose_x + facing_direction(body) * CONTACT_BOX_FRONT * torso
+    back = nose_x - facing_direction(body) * CONTACT_BOX_BEHIND * torso
+    return (min(front, back), nose_y - CONTACT_BOX_ABOVE * torso,
+            max(front, back), nose_y + CONTACT_BOX_BELOW * torso)
+
+
+def in_contact_box(ball, body):
+    left, top, right, bottom = contact_box(body)
+    return left <= ball[0] <= right and top <= ball[1] <= bottom
+
+
+def ball_to_hands(ball, body):
+    return distance(ball, hands_point(body)) / torso_length(body)
 
 
 # ---------------------------------------------------------------
 # Finding contact and release
 # ---------------------------------------------------------------
 
-def find_ball_crossings(bodies, balls):
+def find_ball_contact(bodies, balls):
     """
-    Contact = first frame the ball comes DOWN through the boundary near the head.
-    Release = first frame after that the ball goes back UP through it.
-    Returns (contact_frame, release_frame). Either can be None.
+    Contact = the ball's lowest point while it's in the contact box and at the hands.
+    Release = the first frame after that where the ball is higher again and has
+    left the hands.
     """
-    contact = None
+    touching = [f for f in sorted(balls)
+                if f in bodies and in_contact_box(balls[f], bodies[f])
+                and ball_to_hands(balls[f], bodies[f]) <= BALL_TOUCH_DISTANCE]
+    if not touching:
+        return None, None
+
+    contact = max(touching, key=lambda f: balls[f][1])
     release = None
-    was_above = None   # was the ball above the boundary last time we saw it?
-
     for frame in sorted(balls):
-        body = bodies.get(frame)
-        if body is None:
+        if frame <= contact or frame not in bodies:
             continue
-        ball = balls[frame]
-        if not ball_near_head(ball, body):
-            was_above = None
-            continue
-
-        above = ball[1] < boundary_y(body)
-
-        if contact is None:
-            if was_above is True and not above:
-                contact = frame
-        elif not was_above and above:
+        if (balls[frame][1] < balls[contact][1]
+                and ball_to_hands(balls[frame], bodies[frame]) > BALL_RELEASE_DISTANCE):
             release = frame
             break
-
-        was_above = above
-
     return contact, release
 
 
+def hand_speed(bodies, frame):
+    before, after = bodies.get(frame - 1), bodies.get(frame + 1)
+    if before is None or after is None:
+        return float("inf")
+    moved = distance(hands_point(before), hands_point(after))
+    return moved / torso_length(bodies[frame])
+
+
 def find_contact_by_hands(bodies):
-    """Backup: first frame the hands reach the boundary, or the highest hands."""
-    highest_frame = None
-    highest_y = float("inf")
-    for frame in sorted(bodies):
-        body = bodies[frame]
-        hands_y = hands_point(body)[1]
-        if hands_y <= boundary_y(body):
-            return frame
-        if hands_y < highest_y:
-            highest_y = hands_y
-            highest_frame = frame
-    return highest_frame
+    """
+    Backup when the ball isn't found: hands wait above the head, dip slightly
+    as the ball lands in them, then push up. Contact = where that push starts,
+    found by walking back from the highest point of the push.
+    """
+    frames = sorted(bodies)
+    up = [f for f in frames if hands_above_head(bodies[f]) > 0]
+    if not up:
+        return max(frames, key=lambda f: hands_above_head(bodies[f]))
+
+    def height(f):
+        near = [hands_above_head(bodies[g]) for g in (f - 1, f, f + 1) if g in bodies]
+        return sum(near) / len(near)
+
+    contact = max(up, key=lambda f: hands_above_head(bodies[f]))
+    while (contact - 1 in bodies and hands_above_head(bodies[contact - 1]) > 0
+           and height(contact - 1) < height(contact)):
+        contact -= 1
+    return contact
 
 
-def find_release_by_hands(bodies, contact_frame):
+def frame_before_box(bodies, balls, contact_frame):
+    """
+    The frame right before the ball enters the contact box. Without the ball,
+    the frame right before the hands go up above the head.
+    """
+    entered = None
+    frame = contact_frame
+    while frame in balls and frame in bodies and in_contact_box(balls[frame], bodies[frame]):
+        entered = frame
+        frame -= 1
+    if entered is None:
+        frame = contact_frame
+        while frame - 1 in bodies and hands_above_head(bodies[frame - 1]) > 0:
+            frame -= 1
+        entered = frame
+    before = [f for f in bodies if f < entered]
+    return max(before) if before else contact_frame
+
+
+def find_release_by_hands(bodies, contact_frame, window):
     """Backup: the frame with the highest hands soon after contact."""
-    best_frame = None
-    best_height = -float("inf")
-    for frame in sorted(bodies):
-        if contact_frame < frame <= contact_frame + FOLLOW_THROUGH_FRAMES:
-            height = hands_above_head(bodies[frame])
-            if height > best_height:
-                best_height = height
-                best_frame = frame
-    return best_frame
+    after = [f for f in bodies if contact_frame < f <= contact_frame + window]
+    if not after:
+        return None
+    return max(after, key=lambda f: hands_above_head(bodies[f]))
 
 
 # ---------------------------------------------------------------
@@ -300,18 +308,11 @@ def measure_contact(body):
     torso = torso_length(body)
     shoulders = midpoint(body["left_shoulder"], body["right_shoulder"])
     hands = hands_point(body)
-    nose = body["nose"]
-
-    # Up is a SMALLER y, so "how far up" = start y minus end y
-    dx = hands[0] - shoulders[0]
-    dy_up = shoulders[1] - hands[1]
+    in_front = (hands[0] - shoulders[0]) * facing_direction(body) / torso
 
     return {
-        "hands_level_torso_lengths": abs(body["left_wrist"][1] - body["right_wrist"][1]) / torso,
-        "hands_forward_torso_lengths": dx * facing_direction(body) / torso,
         "hands_above_head_torso_lengths": hands_above_head(body),
-        "contact_to_face_torso_lengths": distance(hands, nose) / torso,
-        "contact_angle_deg": math.degrees(math.atan2(abs(dx), dy_up)),
+        "contact_in_front_torso_lengths": in_front,
     }
 
 
@@ -360,40 +361,34 @@ def analyze_contact(landmarks_csv, video_path=None, balls=None, image_path=None)
 
     ball_positions = ball_by_frame(balls)
 
-    # 1. Contact and release from the ball
-    contact, release = find_ball_crossings(bodies, ball_positions)
-    method = "ball"
-
-    # 2. Backup: use the hands if the ball didn't give us a contact frame
-    if contact is None:
-        method = "hands"
-        contact = find_contact_by_hands(bodies)
-    if release is None:
-        release = find_release_by_hands(bodies, contact)
-
-    # 3. Checks at contact
-    contact_body = bodies[contact]
-    checks = [make_check(name, value)
-              for name, value in measure_contact(contact_body).items()]
-
-    # 4. Follow-through check at release
-    if release is not None:
-        checks.append(make_check("follow_through_above_head_torso_lengths",
-                                 hands_above_head(bodies[release])))
-
     fps = None
     if video_path:
         cap = cv2.VideoCapture(video_path)
         fps = cap.get(cv2.CAP_PROP_FPS) or None
         cap.release()
-        if image_path:
-            save_contact_image(video_path, contact, contact_body,
-                               ball_positions.get(contact), checks, image_path)
+    window = int(FOLLOW_THROUGH_SECONDS * (fps or 30))
+
+    contact, release = find_ball_contact(bodies, ball_positions)
+    method = "ball"
+    if contact is None:
+        method = "hands"
+        contact = find_contact_by_hands(bodies)
+    if release is None:
+        release = find_release_by_hands(bodies, contact, window)
+
+    contact_body = bodies[contact]
+    checks = [make_check(name, value)
+              for name, value in measure_contact(contact_body).items()]
+
+    if video_path and image_path:
+        save_contact_image(video_path, contact, contact_body,
+                           ball_positions.get(contact), checks, image_path)
 
     return {
         "video": {"fps": fps, "frames": len(rows)},
         "contact_frame": contact,
         "release_frame": release,
+        "torso_frame": frame_before_box(bodies, ball_positions, contact),
         "contact_method": method,
         "contact_image": image_path if video_path else None,
         "ball": balls or [],
@@ -407,17 +402,18 @@ def analyze_contact(landmarks_csv, video_path=None, balls=None, image_path=None)
 
 def save_contact_image(video_path, frame_num, body, ball, checks, out_path):
     cap = cv2.VideoCapture(video_path)
-    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
-    ok, frame = cap.read()
+    for _ in range(frame_num + 1):
+        ok, frame = cap.read()
+        if not ok:
+            break
     cap.release()
     if not ok:
         print(f"Could not read frame {frame_num} from {video_path}")
         return
 
-    # Boundary line across the frame
-    by = int(boundary_y(body))
-    cv2.line(frame, (0, by), (frame.shape[1], by), (0, 255, 255), 2)
-    cv2.putText(frame, "boundary", (10, by - 8),
+    left, top, right, bottom = map(int, contact_box(body))
+    cv2.rectangle(frame, (left, top), (right, bottom), (0, 255, 255), 2)
+    cv2.putText(frame, "contact zone", (left, top - 8),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
 
     # Hands, nose, shoulders, ball

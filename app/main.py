@@ -1,6 +1,10 @@
 
-import streamlit as st
+import base64
+import os
+import tempfile
 from html import escape
+
+import streamlit as st
 
 # -------------------------------------------------
 # PAGE SETUP
@@ -12,34 +16,6 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
-
-# -------------------------------------------------
-# PLACEHOLDER FEEDBACK
-# Replace this with actual backend results later
-# -------------------------------------------------
-
-PLACEHOLDER_CHECKS = [
-    {
-        "name": "Hand positioning",
-        "status": "Not evaluated",
-        "feedback": "Feedback will appear here."
-    },
-    {
-        "name": "Elbow positioning",
-        "status": "Not evaluated",
-        "feedback": "Feedback will appear here."
-    },
-    {
-        "name": "Knee positioning",
-        "status": "Not evaluated",
-        "feedback": "Feedback will appear here."
-    },
-    {
-        "name": "Body alignment",
-        "status": "Not evaluated",
-        "feedback": "Feedback will appear here."
-    },
-]
 
 # -------------------------------------------------
 # STYLING
@@ -146,7 +122,9 @@ st.markdown("""
 
     /* Workspace */
 
-    .st-key-workspace {
+    .st-key-workspace,
+    .st-key-login,
+    .st-key-tips {
         background: white;
         border: 1px solid var(--border);
         border-radius: 10px;
@@ -272,6 +250,15 @@ st.markdown("""
         overflow: hidden;
     }
 
+    .result-video,
+    .result-image {
+        width: 100%;
+        border-radius: 7px;
+        background: black;
+        display: block;
+        margin-bottom: 12px;
+    }
+
     .file-info {
         font-size: 12px;
         color: var(--muted);
@@ -336,6 +323,96 @@ st.markdown("""
         white-space: nowrap;
     }
 
+    .feedback-status.pass {
+        background: #e5f4e4;
+        color: #2f6b2c;
+    }
+
+    .feedback-status.fail {
+        background: #fbebeb;
+        color: #a33a3a;
+    }
+
+    .score-number {
+        font-size: 44px;
+        font-weight: 800;
+        letter-spacing: -1.5px;
+        color: var(--black);
+        line-height: 1;
+    }
+
+    .score-number small {
+        font-size: 16px;
+        color: var(--muted);
+        font-weight: 650;
+    }
+
+    .main-tip {
+        font-size: 15px;
+        font-weight: 650;
+        color: var(--black);
+        margin: 10px 0 18px;
+    }
+
+    .check-row {
+        display: flex;
+        gap: 8px;
+        align-items: baseline;
+        font-size: 12px;
+        padding: 5px 0;
+        border-top: 1px solid var(--border);
+    }
+
+    .check-row:first-of-type {
+        margin-top: 10px;
+    }
+
+    .check-mark {
+        width: 14px;
+        font-weight: 800;
+        color: var(--muted);
+    }
+
+    .check-mark.pass {
+        color: #2f6b2c;
+    }
+
+    .check-mark.fail {
+        color: #a33a3a;
+    }
+
+    .check-name {
+        color: var(--black);
+        font-weight: 650;
+        flex: 1;
+    }
+
+    .check-value {
+        color: var(--muted);
+        font-size: 11px;
+        text-align: right;
+    }
+
+    .filming-tips {
+        background: #faf9f6;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 18px 22px 8px;
+        margin-bottom: 24px;
+    }
+
+    .tips-list {
+        margin: 0;
+        padding-left: 20px;
+        color: var(--muted);
+        font-size: 13px;
+        line-height: 1.7;
+    }
+
+    .tips-list b {
+        color: var(--black);
+    }
+
     .feedback-card-description {
         color: var(--muted);
         font-size: 12px;
@@ -396,44 +473,74 @@ st.markdown("""
 # FEEDBACK CARD FUNCTION
 # -------------------------------------------------
 
-def display_feedback_cards(checks):
-    """
-    Display one feedback card per technique check.
-
-    Later, replace the placeholder checks with
-    results returned by the analysis backend.
-    """
-
+def embed_video(data):
+    encoded = base64.b64encode(data).decode()
     st.markdown(
-        '<div class="demo-label">'
-        'DEMO RESULTS · NOT ANALYZED'
-        '</div>',
+        f'<video controls playsinline preload="metadata" class="result-video" '
+        f'src="data:video/mp4;base64,{encoded}"></video>',
         unsafe_allow_html=True
     )
 
-    for check in checks:
 
-        name = escape(str(check["name"]))
-        status = escape(str(check["status"]))
-        feedback = escape(str(check["feedback"]))
+def embed_image(data):
+    encoded = base64.b64encode(data).decode()
+    kind = "png" if data[:4] == b"\x89PNG" else "jpeg"
+    st.markdown(
+        f'<img class="result-image" src="data:image/{kind};base64,{encoded}">',
+        unsafe_allow_html=True
+    )
+
+
+def target_text(check):
+    low, high = check["min"], check["max"]
+    if low is not None and high is not None:
+        return f"target {low:g} to {high:g}"
+    if low is not None:
+        return f"target at least {low:g}"
+    return f"target at most {high:g}"
+
+
+def display_feedback_cards(result):
+    percent = result["percent"]
+    st.markdown(
+        f'<div class="demo-label">SCORE · {result["score"]:g} OF '
+        f'{result["max_score"]} POINTS MEASURED</div>'
+        f'<div class="score-number">{percent if percent is not None else "-"}'
+        f'<small> / 100</small></div>'
+        f'<div class="main-tip">{escape(result["main_tip"])}</div>',
+        unsafe_allow_html=True
+    )
+
+    for group in result["categories"]:
+        checks = [c for c in result["checks"] if c["category"] == group["category"]]
+        if group["points"] is None:
+            badge, css = "Not measured", ""
+            tip = checks[0]["tip"] if checks else "Coming soon."
+        else:
+            badge = f'{group["points"]:g} / {group["weight"]}'
+            css = "pass" if group["points"] == group["weight"] else "fail"
+            failed = [c for c in checks if c["passed"] is False]
+            tip = (failed or checks)[0]["tip"]
+
+        rows = ""
+        for c in checks:
+            mark = {True: "✓", False: "✗", None: "–"}[c["passed"]]
+            mark_css = {True: "pass", False: "fail", None: ""}[c["passed"]]
+            value = ("not measured" if c["value"] is None else
+                     f'{c["value"]:g} {escape(c["unit"])} ({target_text(c)})')
+            rows += (f'<div class="check-row"><span class="check-mark {mark_css}">{mark}</span>'
+                     f'<span class="check-name">{escape(c["name"])}</span>'
+                     f'<span class="check-value">{value}</span></div>')
 
         st.markdown(
-            f"""
-            <div class="feedback-card">
-                <div class="feedback-card-header">
-                    <div class="feedback-card-title">
-                        {name}
-                    </div>
-                    <div class="feedback-status">
-                        {status}
-                    </div>
-                </div>
-
-                <div class="feedback-card-description">
-                    {feedback}
-                </div>
-            </div>
-            """,
+            f'<div class="feedback-card">'
+            f'<div class="feedback-card-header">'
+            f'<div class="feedback-card-title">{escape(group["name"])}</div>'
+            f'<div class="feedback-status {css}">{badge}</div>'
+            f'</div>'
+            f'<div class="feedback-card-description">{escape(tip)}</div>'
+            f'{rows}'
+            f'</div>',
             unsafe_allow_html=True
         )
 
@@ -454,6 +561,11 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+
+from accounts import FILMING_TIPS, current_user, my_sets_page, remember_set
+from pipeline import analyze_video
+
+user = current_user()
 
 # -------------------------------------------------
 # HERO
@@ -594,6 +706,14 @@ with st.container(key="workspace"):
     </div>
     """, unsafe_allow_html=True)
 
+    st.markdown(
+        '<div class="filming-tips">'
+        '<div class="feedback-title">How to film your set</div>'
+        + FILMING_TIPS +
+        '</div>',
+        unsafe_allow_html=True
+    )
+
     video_col, feedback_col = st.columns(
         [1.2, 1],
         gap="large"
@@ -609,9 +729,12 @@ with st.container(key="workspace"):
             label_visibility="collapsed"
         )
 
+        original_slot = landmarks_slot = None
+
         if uploaded_video is not None:
 
-            st.video(uploaded_video)
+            original_slot = st.empty()
+            original_slot.video(uploaded_video)
 
             filename = escape(uploaded_video.name)
             size_mb = (
@@ -624,6 +747,8 @@ with st.container(key="workspace"):
                 f'</div>',
                 unsafe_allow_html=True
             )
+
+            landmarks_slot = st.empty()
 
         else:
 
@@ -648,7 +773,7 @@ with st.container(key="workspace"):
     if st.button(
         "Analyze video",
         type="primary",
-        use_container_width=True,
+        width="stretch",
         disabled=uploaded_video is None
     ):
 
@@ -696,11 +821,25 @@ with st.container(key="workspace"):
                 analysis_request
             )
 
-            # Temporary backend output
-            st.session_state["feedback_results"] = [
-                check.copy()
-                for check in PLACEHOLDER_CHECKS
-            ]
+            suffix = os.path.splitext(uploaded_video.name)[1] or ".mp4"
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                tmp.write(uploaded_video.getbuffer())
+                video_path = tmp.name
+
+            try:
+                with st.spinner("Analyzing your set. This takes about a minute..."):
+                    lead = {"Right": "right", "Left": "left"}.get(lead_leg) or {
+                        "Right-handed": "right", "Left-handed": "left"}.get(dominant_hand)
+                    result = analyze_video(video_path, lead=lead)
+            except ValueError as error:
+                st.error(str(error))
+                result = None
+            finally:
+                os.remove(video_path)
+
+            st.session_state["feedback_results"] = result
+            if result:
+                remember_set(user, uploaded_video.name, result)
 
             # Link feedback to the current inputs
             st.session_state["feedback_request"] = (
@@ -735,9 +874,21 @@ with st.container(key="workspace"):
             and st.session_state.get("feedback_results")
         ):
 
-            display_feedback_cards(
-                st.session_state["feedback_results"]
-            )
+            result = st.session_state["feedback_results"]
+            display_feedback_cards(result)
+
+            if original_slot is not None and result.get("video_original"):
+                with original_slot.container():
+                    embed_video(result["video_original"])
+
+            if landmarks_slot is not None:
+                with landmarks_slot.container():
+                    if result.get("video_landmarks"):
+                        st.markdown("**With body landmarks**")
+                        embed_video(result["video_landmarks"])
+                    if result.get("contact_image"):
+                        st.markdown("**Contact frame**")
+                        embed_image(result["contact_image"])
 
         else:
 
@@ -749,12 +900,16 @@ with st.container(key="workspace"):
                 <div class="feedback-description">
                     Upload your video and complete the
                     player details, then click
-                    Analyze video to preview
-                    the feedback cards.
+                    Analyze video to get your
+                    score and coaching tips.
                 </div>
             </div>
             """, unsafe_allow_html=True)
 
+
+st.write("")
+st.subheader("My sets")
+my_sets_page(user)
 
 # -------------------------------------------------
 # FOOTER

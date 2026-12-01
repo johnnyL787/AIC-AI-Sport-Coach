@@ -2,8 +2,9 @@ import argparse
 import math
 
 from rules import ELBOW_RULES, MIN_VISIBILITY, ELBOW_AVERAGE_FRAMES
+from rules import FOLLOW_THROUGH_SECONDS
 from contact_check import (load_rows, load_ball_csv, bodies_by_frame,
-                           torso_length, analyze_contact, FOLLOW_THROUGH_FRAMES)
+                           torso_length, analyze_contact)
 
 
 CHECK_INFO = {
@@ -21,20 +22,14 @@ CHECK_INFO = {
         "low": "Raise your elbows to shoulder height or higher.",
         "high": "Raise your elbows to shoulder height or higher.",
     },
-    "elbow_extension_deg": {
-        "name": "Arms push through",
-        "unit": "deg",
-        "pass": "Good push, your arms extend through the ball.",
-        "low": "Push through the ball by straightening your arms.",
-        "high": "Push through the ball by straightening your arms.",
-    },
-    "elbow_symmetry_deg": {
-        "name": "Both arms even",
-        "unit": "deg",
-        "pass": "Both arms are working evenly.",
-        "low": "Use both arms evenly.",
-        "high": "Use both arms evenly.",
-    },
+}
+
+FOLLOW_INFO = {
+    "name": "Follow-through",
+    "unit": "torso lengths",
+    "pass": "Good finish, your hands stay up above your head as the ball leaves.",
+    "low": "Keep your hands up above your head as the ball leaves.",
+    "high": "Keep your hands up above your head as the ball leaves.",
 }
 
 NOT_MEASURED_TIP = "Film from the side with your arms in view through the end of the set."
@@ -83,8 +78,8 @@ def elbow_height(row, side, torso):
     return (shoulder[1] - elbow[1]) / torso   # smaller y = higher on screen
 
 
-def make_check(rule_name, value, phase, missing_tip=NOT_MEASURED_TIP):
-    info = CHECK_INFO[rule_name]
+def make_check(rule_name, value, phase, missing_tip=NOT_MEASURED_TIP, category="elbows"):
+    info = FOLLOW_INFO if rule_name == "follow_through_hands_up_torso_lengths" else CHECK_INFO[rule_name]
     low = ELBOW_RULES[rule_name]["min"]
     high = ELBOW_RULES[rule_name]["max"]
 
@@ -99,7 +94,7 @@ def make_check(rule_name, value, phase, missing_tip=NOT_MEASURED_TIP):
 
     return {
         "name": info["name"],
-        "category": "elbows",
+        "category": category,
         "phase": phase,
         "value": None if value is None else round(value, 2),
         "unit": info["unit"],
@@ -126,22 +121,32 @@ def check_elbows(rows, contact_frame, release_frame=None):
     height = average([elbow_height(r, side, torso)
                       for r in near_rows for side in ("left", "right")])
 
-    symmetry = abs(left - right) if left is not None and right is not None else None
-
-    end = release_frame if release_frame is not None else contact_frame + FOLLOW_THROUGH_FRAMES
-    end = max(end, contact_frame + 1)
-    later = [average([elbow_angle(by_frame[f], "left"), elbow_angle(by_frame[f], "right")])
-             for f in range(contact_frame + 1, end + 1) if f in by_frame]
-    later = [a for a in later if a is not None]
-    extension = max(later) - bend if later and bend is not None else None
-
     return [
         make_check("elbow_angle_deg", bend, "contact"),
         make_check("elbow_above_shoulder_torso_lengths", height, "contact"),
-        make_check("elbow_extension_deg", extension, "follow"),
-        make_check("elbow_symmetry_deg", symmetry, "contact",
-                   "Only one arm was visible from the side, so this wasn't scored."),
     ]
+
+
+def check_follow_through(rows, contact_frame, release_frame, fps=30):
+    """How far above the head the hands are as the ball leaves (torso lengths)."""
+    by_frame = {int(r["frame"]): r for r in rows}
+    bodies = bodies_by_frame(rows)
+    start = release_frame if release_frame is not None else contact_frame + 1
+    end = start + int(FOLLOW_THROUGH_SECONDS * (fps or 30))
+    heights = []
+    for f in range(start, end + 1):
+        if f not in by_frame or f not in bodies:
+            continue
+        nose_y = bodies[f]["nose"][1]
+        torso = torso_length(bodies[f])
+        for side in ("left", "right"):
+            wrist = visible_point(by_frame[f], f"{side}_wrist")
+            if wrist:
+                heights.append((nose_y - wrist[1]) / torso)
+    value = max(heights) if heights else None
+    return make_check("follow_through_hands_up_torso_lengths", value, "follow",
+                      "Film through the end of the set so the follow-through is visible.",
+                      category="follow_through")
 
 
 def main():

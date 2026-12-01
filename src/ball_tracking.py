@@ -207,7 +207,7 @@ def draw_ball(frame, x, y, r, detected):
     cv2.circle(frame, (int(x), int(y)), int(r), color, 4)
 
 
-def track_video(video, fps):
+def track_video(video, fps, show=True):
     track_data = []
     tracks = []
     state = None
@@ -281,9 +281,10 @@ def track_video(video, fps):
                         state = None
             next_row = current_frame + 1
 
-        cv2.imshow("Ball Tracking", frame)
-        if cv2.waitKey(25) & 0xFF == ord("q"):
-            break
+        if show:
+            cv2.imshow("Ball Tracking", frame)
+            if cv2.waitKey(25) & 0xFF == ord("q"):
+                break
         current_frame += 1
 
     if mode == "lock" and current_frame > next_row:
