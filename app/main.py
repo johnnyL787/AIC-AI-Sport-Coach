@@ -491,52 +491,132 @@ st.markdown("""
         color: var(--muted);
     }
 
-    /* Individual feedback cards */
+    /* Individual feedback cards - visual presentation only */
+
+    .feedback-intro {
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.5;
+        margin: 0 0 16px;
+    }
 
     .feedback-card {
         background: #ffffff;
         border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 16px;
-        margin-bottom: 12px;
+        border-radius: 12px;
+        padding: 18px;
+        margin-bottom: 14px;
+        box-shadow: 0 2px 9px rgba(23, 23, 23, 0.025);
     }
 
     .feedback-card-header {
         display: flex;
         justify-content: space-between;
-        align-items: flex-start;
-        gap: 10px;
-        margin-bottom: 10px;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 12px;
     }
 
     .feedback-card-title {
-        font-size: 14px;
-        font-weight: 700;
+        font-size: 15px;
+        font-weight: 750;
+        line-height: 1.3;
         color: var(--black);
     }
 
     .feedback-status {
+        display: inline-block;
+        flex-shrink: 0;
         background: #f2f0ec;
         color: #69645d;
-        border-radius: 4px;
-        font-size: 10px;
-        font-weight: 650;
-        padding: 5px 8px;
+        border-radius: 100px;
+        font-size: 11px;
+        font-weight: 700;
+        padding: 6px 10px;
         white-space: nowrap;
     }
 
+    .feedback-status.is-good {
+        background: #e8f6ed;
+        color: #24673b;
+    }
+
+    .feedback-status.is-review {
+        background: #fff0e5;
+        color: #a34c1b;
+    }
+
+    .feedback-status.is-measured {
+        background: #eef2fa;
+        color: #486080;
+    }
+
     .feedback-card-description {
+        color: #524d47;
+        font-size: 13px;
+        line-height: 1.65;
+    }
+
+    .feedback-check {
+        padding: 11px 0;
+        border-top: 1px solid #f0ede9;
+    }
+
+    .feedback-check-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 4px;
+    }
+
+    .feedback-check-name {
+        font-size: 13px;
+        color: var(--black);
+        font-weight: 700;
+        line-height: 1.35;
+    }
+
+    .feedback-check-tip {
+        color: #655d56;
+        font-size: 12px;
+        line-height: 1.55;
+    }
+
+    .feedback-check-value {
+        color: var(--muted);
+        font-size: 11px;
+        margin-top: 6px;
+    }
+
+    .feedback-details {
+        margin-top: 10px;
+        padding-top: 11px;
+        border-top: 1px solid #f0ede9;
         color: var(--muted);
         font-size: 12px;
+    }
+
+    .feedback-details summary {
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 700;
+        color: #685d54;
+    }
+
+    .feedback-details p {
+        margin: 10px 0 0;
         line-height: 1.6;
         white-space: pre-line;
+        overflow-wrap: anywhere;
     }
 
     .demo-label {
         font-size: 11px;
         color: var(--orange);
-        font-weight: 700;
-        margin-bottom: 13px;
+        font-weight: 750;
+        letter-spacing: 0.8px;
+        margin-bottom: 7px;
     }
 
     /* Footer */
@@ -587,44 +667,103 @@ st.markdown("""
 # -------------------------------------------------
 
 def display_feedback_cards(checks):
-    """
-    Display one feedback card per technique check.
-
-    Later, replace the placeholder checks with
-    results returned by the analysis backend.
-    """
+    """Render the existing backend results as readable coaching feedback."""
 
     st.markdown(
-        '<div class="demo-label">'
-        'VIDEO ANALYSIS · PROTOTYPE FEEDBACK'
-        '</div>',
-        unsafe_allow_html=True
+        '<div class="demo-label">YOUR FORM FEEDBACK</div>'
+        '<div class="feedback-intro">See what looks good and where to focus '
+        'your next practice. Measurements are available under details.</div>',
+        unsafe_allow_html=True,
     )
 
     for check in checks:
-
         name = escape(str(check["name"]))
-        status = escape(str(check["status"]))
-        feedback = escape(str(check["feedback"]))
+        status = str(check["status"])
+        feedback = str(check["feedback"])
+
+        if status == "Pass" or (
+            status.endswith(" pass") and status.split("/", 1)[0].isdigit()
+            and status.split("/", 1)[0] == status.split("/", 1)[-1].split(" ")[0]
+        ):
+            status_class = "is-good"
+        elif status == "Needs review":
+            status_class = "is-review"
+        elif status == "Measured":
+            status_class = "is-measured"
+        elif status.endswith(" pass"):
+            status_class = "is-review"
+        else:
+            status_class = ""
+
+        # The hand card contains one backend-provided feedback line per check.
+        # Split it for presentation only; do not modify the calculations or tips.
+        if name == "Hand positioning &amp; follow-through":
+            import re
+
+            lines = [line.strip() for line in feedback.splitlines() if line.strip()]
+            check_rows = []
+            for line in lines:
+                match = re.fullmatch(
+                    r"(.+?): (-?\d+(?:\.\d+)?) (.+?) — (Pass|Needs review)\. (.*)",
+                    line,
+                )
+                if not match:
+                    check_rows.append(
+                        '<div class="feedback-check">'
+                        f'<div class="feedback-check-tip">{escape(line)}</div>'
+                        '</div>'
+                    )
+                    continue
+                label, value, unit, result, tip = match.groups()
+                chip = "Good" if result == "Pass" else "Review"
+                chip_class = "is-good" if result == "Pass" else "is-review"
+                check_rows.append(
+                    '<div class="feedback-check">'
+                    '<div class="feedback-check-top">'
+                    f'<span class="feedback-check-name">{escape(label)}</span>'
+                    f'<span class="feedback-status {chip_class}">{chip}</span>'
+                    '</div>'
+                    f'<div class="feedback-check-tip">{escape(tip)}</div>'
+                    '<details class="feedback-details">'
+                    '<summary>View measurement</summary>'
+                    f'<p>{escape(value)} {escape(unit)}</p>'
+                    '</details>'
+                    '</div>'
+                )
+
+            inner = "".join(check_rows) if check_rows else (
+                f'<div class="feedback-card-description">{escape(feedback)}</div>'
+            )
+        else:
+            # Show a plain-language status without claiming unconfigured
+            # coaching thresholds have been validated.
+            if status == "Measured":
+                summary = "Measurements recorded. Technique rating is not available yet."
+            elif status == "Not measured":
+                summary = "This measurement could not be calculated from the video."
+            elif status == "Pass":
+                summary = "Looking good based on the current technique checks."
+            elif status == "Needs review":
+                summary = "This technique may need a closer look."
+            else:
+                summary = "Analysis details are available below."
+            inner = (
+                f'<div class="feedback-card-description">{escape(summary)}</div>'
+                '<details class="feedback-details">'
+                '<summary>View measurements and details</summary>'
+                f'<p>{escape(feedback)}</p>'
+                '</details>'
+            )
 
         st.markdown(
-            f"""
-            <div class="feedback-card">
-                <div class="feedback-card-header">
-                    <div class="feedback-card-title">
-                        {name}
-                    </div>
-                    <div class="feedback-status">
-                        {status}
-                    </div>
-                </div>
-
-                <div class="feedback-card-description">
-                    {feedback}
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True
+            '<div class="feedback-card">'
+            '<div class="feedback-card-header">'
+            f'<div class="feedback-card-title">{name}</div>'
+            f'<span class="feedback-status {status_class}">{escape(status)}</span>'
+            '</div>'
+            f'{inner}'
+            '</div>',
+            unsafe_allow_html=True,
         )
 
 
