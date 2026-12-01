@@ -2,6 +2,21 @@
 import streamlit as st
 from html import escape
 
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+sys.path.insert(0, str(SRC))
+
+import math
+
+from contact_check import analyze_contact, get_point
+from pose_checks import measure_pose, check_range
+
 # -------------------------------------------------
 # PAGE SETUP
 # -------------------------------------------------
@@ -40,6 +55,180 @@ PLACEHOLDER_CHECKS = [
         "feedback": "Feedback will appear here."
     },
 ]
+
+
+def elbow_angle(shoulder, elbow, wrist):
+    """Return the joint angle in degrees; no pass/fail rule is defined yet."""
+    a = (shoulder[0] - elbow[0], shoulder[1] - elbow[1])
+    b = (wrist[0] - elbow[0], wrist[1] - elbow[1])
+    length = math.hypot(*a) * math.hypot(*b)
+    if not length:
+        raise ValueError("Elbow landmarks are too close together.")
+    cosine = max(-1.0, min(1.0, (a[0] * b[0] + a[1] * b[1]) / length))
+    return math.degrees(math.acos(cosine))
+
+
+def analyze_uploaded_video(uploaded_video, facing, use_ball_tracking=False):
+    """Run teammate backends and return UI cards, annotated contact image, and notes."""
+    video_id = uuid4().hex
+    suffix = Path(uploaded_video.name).suffix.lower()
+    output_dir = ROOT / "out"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = output_dir / f"{video_id}_landmarks.csv"
+    annotated_path = output_dir / f"{video_id}_annotated.mp4"
+    image_path = output_dir / f"{video_id}_contact.png"
+    warnings = []
+
+    try:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            video_path = Path(temp_dir) / f"{video_id}{suffix}"
+            video_path.write_bytes(uploaded_video.getvalue())
+
+            # Extract body landmarks using the team's existing MediaPipe script.
+            subprocess.run(
+                [sys.executable, str(SRC / "pose_landmarks.py"), str(video_path)],
+                cwd=ROOT,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=300,
+            )
+            if not csv_path.is_file():
+                raise ValueError("Pose processing did not produce a landmarks CSV.")
+
+            balls = None
+            if use_ball_tracking:
+                # Optional because it uses a separate YOLO model and is slower.
+                try:
+                    from ball_tracking import track_ball
+                    payload = track_ball(str(video_path), show=False, progress=False)
+                    if payload and payload.get("ball"):
+                        balls = payload["ball"]
+                    else:
+                        warnings.append("Ball tracking found no usable data; used hand movement.")
+                except Exception as error:
+                    warnings.append(
+                        f"Ball tracking unavailable ({type(error).__name__}); "
+                        "used hand movement instead."
+                    )
+
+            # Current teammate API returns structured checks, tips, and frames.
+            contact = analyze_contact(
+                str(csv_path),
+                video_path=str(video_path),
+                balls=balls,
+                image_path=str(image_path),
+            )
+            checks = contact["checks"]
+            if not checks:
+                raise ValueError("Contact analysis returned no checks.")
+
+            passed_count = sum(bool(c["passed"]) for c in checks)
+            contact_lines = []
+            for check in checks:
+                status = "Pass" if check["passed"] else "Needs review"
+                detail = (
+                    f"{check['name']}: {check['value']:.2f} "
+                    f"{check['unit']} — {status}. {check['tip']}"
+                )
+                contact_lines.append(detail)
+
+            hand_card = {
+                "name": "Hand positioning & follow-through",
+                "status": f"{passed_count}/{len(checks)} pass",
+                "feedback": "\n".join(contact_lines),
+            }
+
+            # The pose backend defines knee/torso measurements, but the
+            # associated min/max rules are currently unset in rules.py.
+            rows = []
+            import csv
+            with csv_path.open(newline="") as csv_file:
+                rows = list(csv.DictReader(csv_file))
+            frame_num = int(contact["contact_frame"])
+            contact_row = next(
+                (r for r in rows if int(r["frame"]) == frame_num), None
+            )
+            if contact_row is None:
+                raise ValueError("Contact frame is missing from the landmarks CSV.")
+
+            knee_card = {
+                "name": "Knee positioning",
+                "status": "Not measured",
+                "feedback": "Knee landmarks unavailable for the estimated contact frame.",
+            }
+            body_card = {
+                "name": "Body alignment",
+                "status": "Not measured",
+                "feedback": "Torso landmarks unavailable for the estimated contact frame.",
+            }
+            try:
+                left, right, left_lead, lean = measure_pose(contact_row, facing)
+                knee_rule = check_range("knee_forward_torso_lengths", left, right)
+                lead_rule = check_range("left_knee_lead_torso_lengths", left_lead)
+                lean_rule = check_range("torso_lean_deg", lean)
+                knee_card = {
+                    "name": "Knee positioning",
+                    "status": "Measured" if "UNSET" in (knee_rule, lead_rule) else (
+                        "Pass" if knee_rule == lead_rule == "PASS" else "Needs review"
+                    ),
+                    "feedback": (
+                        f"Left knee: {left:+.2f}; right knee: {right:+.2f} "
+                        f"torso lengths forward. Left-leg lead: {left_lead:+.2f}. "
+                        f"Knee rule: {knee_rule}; lead rule: {lead_rule}."
+                    ),
+                }
+                body_card = {
+                    "name": "Body alignment",
+                    "status": "Measured" if lean_rule == "UNSET" else (
+                        "Pass" if lean_rule == "PASS" else "Needs review"
+                    ),
+                    "feedback": f"Torso lean: {lean:.1f}°. Rule: {lean_rule}.",
+                }
+            except (TypeError, KeyError, ValueError, ZeroDivisionError) as error:
+                warnings.append("Knee/body measurement unavailable at contact frame.")
+
+            elbow_lines = []
+            for side in ("left", "right"):
+                shoulder = get_point(contact_row, f"{side}_shoulder")
+                elbow = get_point(contact_row, f"{side}_elbow")
+                wrist = get_point(contact_row, f"{side}_wrist")
+                if all(p is not None for p in (shoulder, elbow, wrist)):
+                    try:
+                        degrees = elbow_angle(shoulder, elbow, wrist)
+                        elbow_lines.append(f"{side.title()} elbow: {degrees:.1f}°")
+                    except ValueError:
+                        continue
+            elbow_card = {
+                "name": "Elbow positioning",
+                "status": "Measured" if elbow_lines else "Not measured",
+                "feedback": (
+                    "; ".join(elbow_lines) + ". No elbow pass/fail threshold is set yet."
+                    if elbow_lines else "Elbow landmarks unavailable at contact frame."
+                ),
+            }
+
+            image_bytes = image_path.read_bytes() if image_path.exists() else None
+            if image_bytes is None:
+                warnings.append("Could not render the annotated contact frame.")
+
+            method = contact.get("contact_method", "hands")
+            method_label = (
+                "Ball-boundary estimate" if method == "ball"
+                else "Hand-height estimate (ball contact not confirmed)"
+            )
+            return {
+                "cards": [hand_card, elbow_card, knee_card, body_card],
+                "image": image_bytes,
+                "frame": frame_num,
+                "method": method_label,
+                "warnings": warnings,
+            }
+    finally:
+        for path in (csv_path, annotated_path, image_path):
+            path.unlink(missing_ok=True)
+
 
 # -------------------------------------------------
 # STYLING
@@ -302,51 +491,132 @@ st.markdown("""
         color: var(--muted);
     }
 
-    /* Individual feedback cards */
+    /* Individual feedback cards - visual presentation only */
+
+    .feedback-intro {
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.5;
+        margin: 0 0 16px;
+    }
 
     .feedback-card {
         background: #ffffff;
         border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 16px;
-        margin-bottom: 12px;
+        border-radius: 12px;
+        padding: 18px;
+        margin-bottom: 14px;
+        box-shadow: 0 2px 9px rgba(23, 23, 23, 0.025);
     }
 
     .feedback-card-header {
         display: flex;
         justify-content: space-between;
-        align-items: flex-start;
-        gap: 10px;
-        margin-bottom: 10px;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 12px;
     }
 
     .feedback-card-title {
-        font-size: 14px;
-        font-weight: 700;
+        font-size: 15px;
+        font-weight: 750;
+        line-height: 1.3;
         color: var(--black);
     }
 
     .feedback-status {
+        display: inline-block;
+        flex-shrink: 0;
         background: #f2f0ec;
         color: #69645d;
-        border-radius: 4px;
-        font-size: 10px;
-        font-weight: 650;
-        padding: 5px 8px;
+        border-radius: 100px;
+        font-size: 11px;
+        font-weight: 700;
+        padding: 6px 10px;
         white-space: nowrap;
     }
 
+    .feedback-status.is-good {
+        background: #e8f6ed;
+        color: #24673b;
+    }
+
+    .feedback-status.is-review {
+        background: #fff0e5;
+        color: #a34c1b;
+    }
+
+    .feedback-status.is-measured {
+        background: #eef2fa;
+        color: #486080;
+    }
+
     .feedback-card-description {
+        color: #524d47;
+        font-size: 13px;
+        line-height: 1.65;
+    }
+
+    .feedback-check {
+        padding: 11px 0;
+        border-top: 1px solid #f0ede9;
+    }
+
+    .feedback-check-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 4px;
+    }
+
+    .feedback-check-name {
+        font-size: 13px;
+        color: var(--black);
+        font-weight: 700;
+        line-height: 1.35;
+    }
+
+    .feedback-check-tip {
+        color: #655d56;
+        font-size: 12px;
+        line-height: 1.55;
+    }
+
+    .feedback-check-value {
+        color: var(--muted);
+        font-size: 11px;
+        margin-top: 6px;
+    }
+
+    .feedback-details {
+        margin-top: 10px;
+        padding-top: 11px;
+        border-top: 1px solid #f0ede9;
         color: var(--muted);
         font-size: 12px;
+    }
+
+    .feedback-details summary {
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 700;
+        color: #685d54;
+    }
+
+    .feedback-details p {
+        margin: 10px 0 0;
         line-height: 1.6;
+        white-space: pre-line;
+        overflow-wrap: anywhere;
     }
 
     .demo-label {
         font-size: 11px;
         color: var(--orange);
-        font-weight: 700;
-        margin-bottom: 13px;
+        font-weight: 750;
+        letter-spacing: 0.8px;
+        margin-bottom: 7px;
     }
 
     /* Footer */
@@ -397,44 +667,103 @@ st.markdown("""
 # -------------------------------------------------
 
 def display_feedback_cards(checks):
-    """
-    Display one feedback card per technique check.
-
-    Later, replace the placeholder checks with
-    results returned by the analysis backend.
-    """
+    """Render the existing backend results as readable coaching feedback."""
 
     st.markdown(
-        '<div class="demo-label">'
-        'DEMO RESULTS · NOT ANALYZED'
-        '</div>',
-        unsafe_allow_html=True
+        '<div class="demo-label">YOUR FORM FEEDBACK</div>'
+        '<div class="feedback-intro">See what looks good and where to focus '
+        'your next practice. Measurements are available under details.</div>',
+        unsafe_allow_html=True,
     )
 
     for check in checks:
-
         name = escape(str(check["name"]))
-        status = escape(str(check["status"]))
-        feedback = escape(str(check["feedback"]))
+        status = str(check["status"])
+        feedback = str(check["feedback"])
+
+        if status == "Pass" or (
+            status.endswith(" pass") and status.split("/", 1)[0].isdigit()
+            and status.split("/", 1)[0] == status.split("/", 1)[-1].split(" ")[0]
+        ):
+            status_class = "is-good"
+        elif status == "Needs review":
+            status_class = "is-review"
+        elif status == "Measured":
+            status_class = "is-measured"
+        elif status.endswith(" pass"):
+            status_class = "is-review"
+        else:
+            status_class = ""
+
+        # The hand card contains one backend-provided feedback line per check.
+        # Split it for presentation only; do not modify the calculations or tips.
+        if name == "Hand positioning &amp; follow-through":
+            import re
+
+            lines = [line.strip() for line in feedback.splitlines() if line.strip()]
+            check_rows = []
+            for line in lines:
+                match = re.fullmatch(
+                    r"(.+?): (-?\d+(?:\.\d+)?) (.+?) — (Pass|Needs review)\. (.*)",
+                    line,
+                )
+                if not match:
+                    check_rows.append(
+                        '<div class="feedback-check">'
+                        f'<div class="feedback-check-tip">{escape(line)}</div>'
+                        '</div>'
+                    )
+                    continue
+                label, value, unit, result, tip = match.groups()
+                chip = "Good" if result == "Pass" else "Review"
+                chip_class = "is-good" if result == "Pass" else "is-review"
+                check_rows.append(
+                    '<div class="feedback-check">'
+                    '<div class="feedback-check-top">'
+                    f'<span class="feedback-check-name">{escape(label)}</span>'
+                    f'<span class="feedback-status {chip_class}">{chip}</span>'
+                    '</div>'
+                    f'<div class="feedback-check-tip">{escape(tip)}</div>'
+                    '<details class="feedback-details">'
+                    '<summary>View measurement</summary>'
+                    f'<p>{escape(value)} {escape(unit)}</p>'
+                    '</details>'
+                    '</div>'
+                )
+
+            inner = "".join(check_rows) if check_rows else (
+                f'<div class="feedback-card-description">{escape(feedback)}</div>'
+            )
+        else:
+            # Show a plain-language status without claiming unconfigured
+            # coaching thresholds have been validated.
+            if status == "Measured":
+                summary = "Measurements recorded. Technique rating is not available yet."
+            elif status == "Not measured":
+                summary = "This measurement could not be calculated from the video."
+            elif status == "Pass":
+                summary = "Looking good based on the current technique checks."
+            elif status == "Needs review":
+                summary = "This technique may need a closer look."
+            else:
+                summary = "Analysis details are available below."
+            inner = (
+                f'<div class="feedback-card-description">{escape(summary)}</div>'
+                '<details class="feedback-details">'
+                '<summary>View measurements and details</summary>'
+                f'<p>{escape(feedback)}</p>'
+                '</details>'
+            )
 
         st.markdown(
-            f"""
-            <div class="feedback-card">
-                <div class="feedback-card-header">
-                    <div class="feedback-card-title">
-                        {name}
-                    </div>
-                    <div class="feedback-status">
-                        {status}
-                    </div>
-                </div>
-
-                <div class="feedback-card-description">
-                    {feedback}
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True
+            '<div class="feedback-card">'
+            '<div class="feedback-card-header">'
+            f'<div class="feedback-card-title">{name}</div>'
+            f'<span class="feedback-status {status_class}">{escape(status)}</span>'
+            '</div>'
+            f'{inner}'
+            '</div>',
+            unsafe_allow_html=True,
         )
 
 
@@ -575,6 +904,19 @@ with st.container(key="workspace"):
             )
         )
 
+    # Required by pose_checks.py: screen-facing direction, not set direction.
+    facing = st.selectbox(
+        "Player facing on screen",
+        ["Right", "Left"],
+        index=None,
+        placeholder="Select how the player faces in the video",
+    )
+    use_ball_tracking = st.checkbox(
+        "Try experimental ball tracking (slower)",
+        value=False,
+        help="Requires the YOLO model. Without it, contact uses hand movement.",
+    )
+
     st.divider()
 
     # ---------------------------------------------
@@ -632,6 +974,9 @@ with st.container(key="workspace"):
                 "visible in the recording."
             )
 
+        # Contact image will appear directly under the uploaded video.
+        contact_image_placeholder = st.empty()
+
     with feedback_col:
 
         st.markdown("**Technique feedback**")
@@ -677,6 +1022,9 @@ with st.container(key="workspace"):
                 "Please select your setting direction."
             )
 
+        elif not facing:
+            st.warning("Please choose the player's facing direction on screen.")
+
         else:
 
             # Save input metadata for future analysis
@@ -696,22 +1044,42 @@ with st.container(key="workspace"):
                 analysis_request
             )
 
-            # Temporary backend output
-            st.session_state["feedback_results"] = [
-                check.copy()
-                for check in PLACEHOLDER_CHECKS
-            ]
+            for key in ("feedback_results", "feedback_request", "contact_image",
+                        "contact_method", "contact_frame", "analysis_warnings"):
+                st.session_state.pop(key, None)
 
-            # Link feedback to the current inputs
-            st.session_state["feedback_request"] = (
-                uploaded_video.name,
-                uploaded_video.size,
-                dominant_hand,
-                lead_leg,
-                set_type,
-                custom_set,
-                set_direction
-            )
+            try:
+                with st.spinner("Processing video and checking technique..."):
+                    analysis = analyze_uploaded_video(
+                        uploaded_video,
+                        facing=facing.lower(),
+                        use_ball_tracking=use_ball_tracking,
+                    )
+
+                st.session_state["feedback_results"] = analysis["cards"]
+                st.session_state["contact_image"] = analysis["image"]
+                st.session_state["contact_method"] = analysis["method"]
+                st.session_state["contact_frame"] = analysis["frame"]
+                st.session_state["analysis_warnings"] = analysis["warnings"]
+                st.session_state["feedback_request"] = (
+                    uploaded_video.name,
+                    uploaded_video.size,
+                    dominant_hand,
+                    lead_leg,
+                    set_type,
+                    custom_set,
+                    set_direction,
+                    facing,
+                    use_ball_tracking,
+                )
+            except subprocess.TimeoutExpired:
+                st.error("Pose processing timed out. Try a shorter video.")
+            except subprocess.CalledProcessError as error:
+                st.error("Pose detection could not process this video.")
+                with st.expander("Technical error details"):
+                    st.code((error.stderr or "")[-3000:])
+            except (OSError, ValueError, KeyError, ZeroDivisionError) as error:
+                st.error(f"Video analysis could not complete: {error}")
 
     # ---------------------------------------------
     # DISPLAY FEEDBACK
@@ -724,8 +1092,22 @@ with st.container(key="workspace"):
         lead_leg,
         set_type,
         custom_set,
-        set_direction
+        set_direction,
+        facing,
+        use_ball_tracking,
     )
+
+    # Render contact image only for the inputs that were analyzed.
+    with contact_image_placeholder.container():
+        if st.session_state.get("feedback_request") == current_request:
+            contact_image = st.session_state.get("contact_image")
+            if contact_image:
+                st.markdown("**Estimated contact frame**")
+                st.image(contact_image, use_container_width=True)
+                st.caption(
+                    f"Frame {st.session_state.get('contact_frame')} · "
+                    f"{st.session_state.get('contact_method', '')}"
+                )
 
     with feedback_placeholder.container():
 
@@ -738,6 +1120,8 @@ with st.container(key="workspace"):
             display_feedback_cards(
                 st.session_state["feedback_results"]
             )
+            for warning in st.session_state.get("analysis_warnings", []):
+                st.caption(warning)
 
         else:
 
