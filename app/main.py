@@ -2,6 +2,25 @@
 import streamlit as st
 from html import escape
 
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+sys.path.insert(0, str(SRC))
+
+from contact_check import (
+    load_rows,
+    find_contact_frame,
+    get_body,
+    measure,
+    run_checks,
+    save_contact_image,
+)
+
 # -------------------------------------------------
 # PAGE SETUP
 # -------------------------------------------------
@@ -40,6 +59,92 @@ PLACEHOLDER_CHECKS = [
         "feedback": "Feedback will appear here."
     },
 ]
+
+
+def analyze_hand_contact(uploaded_video):
+    """Return a real hand-height card and contact-frame image."""
+
+    video_id = uuid4().hex
+    suffix = Path(uploaded_video.name).suffix.lower()
+    output_dir = ROOT / "out"
+
+    csv_path = output_dir / f"{video_id}_landmarks.csv"
+    annotated_path = output_dir / f"{video_id}_annotated.mp4"
+    image_path = output_dir / f"{video_id}_contact.png"
+
+    try:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            video_path = Path(temp_dir) / f"{video_id}{suffix}"
+            video_path.write_bytes(uploaded_video.getvalue())
+
+            # Generate the pose landmarks CSV.
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SRC / "pose_landmarks.py"),
+                    str(video_path),
+                ],
+                cwd=ROOT,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=300,
+            )
+
+            # Find the estimated contact frame.
+            rows = load_rows(csv_path)
+            contact_row, method = find_contact_frame(rows)
+
+            if contact_row is None:
+                raise ValueError("No usable body landmarks were detected.")
+
+            body = get_body(contact_row)
+            if body is None:
+                raise ValueError("Contact frame has missing landmarks.")
+
+            # Use Praneet's calculations and rules.
+            results = run_checks(measure(body))
+
+            height, minimum, maximum, passed = results[
+                "hands_above_head_torso_lengths"
+            ]
+
+            frame_number = int(contact_row["frame"])
+
+            # Save Praneet's annotated contact image.
+            save_contact_image(
+                str(video_path),
+                frame_number,
+                body,
+                results,
+                str(image_path),
+            )
+
+            if not image_path.exists():
+                raise ValueError("Could not generate contact image.")
+
+            image_bytes = image_path.read_bytes()
+
+            status = "Pass" if passed else "Needs review"
+            feedback = (
+                f"Hand height: {height:.2f} torso lengths above nose. "
+                f"Expected range: {minimum:.2f}–{maximum:.2f}. "
+                f"Estimated contact frame: {frame_number}."
+            )
+
+            card = {
+                "name": "Hand positioning",
+                "status": status,
+                "feedback": feedback,
+            }
+
+            return card, image_bytes, method
+
+    finally:
+        # Clean up the generated analysis files.
+        for path in (csv_path, annotated_path, image_path):
+            path.unlink(missing_ok=True)
 
 # -------------------------------------------------
 # STYLING
@@ -389,7 +494,7 @@ st.markdown("""
         }
     }
 </style>
-""", unsafe_allow_html=True)
+""", unsafe_allow_html=True) 
 
 
 # -------------------------------------------------
