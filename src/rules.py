@@ -26,7 +26,7 @@ BODY_RULES = {
 
 # Back set to the opposite: leaning back is good, leaning forward is not.
 # Positive = forward, negative = back.
-BACK_SET_TORSO_LEAN = {"min": -15, "max": 6}
+BACK_SET_TORSO_LEAN = {"min": -15, "max": 2}
 
 # Feet: 1.0 = both feet point straight at the target, 0 = at the camera, -1 = backwards.
 FEET_RULES = {

@@ -5,5 +5,5 @@ __pycache__/
 *.mp4
 *.mov
 .DS_Store
-models/.streamlit/secrets.toml
+.streamlit/secrets.toml
 *.db
