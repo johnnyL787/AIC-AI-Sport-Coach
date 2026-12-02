@@ -23,7 +23,7 @@ FILMING_TIPS = (
     '<li><b>Keep the phone still.</b> Use a tripod or lean it on something; '
     'don\'t zoom or follow the ball.</li>'
     '<li><b>Suggestion:</b> film in good, even light and avoid bright lamps right behind your head.</li>'
-    '<li><b>Only you in the frame</b>, with one set per video: start before the ball '
+    '<li><b>Make sure you\'re the only one in the camera</b>, with one set per video: start before the ball '
     'reaches you and stop after your follow-through (about 5 seconds).</li>'
     '</ol>'
 )
