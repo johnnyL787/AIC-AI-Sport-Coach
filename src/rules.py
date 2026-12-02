@@ -8,20 +8,29 @@ POSE_RULES = {
 
 # Praneet adds the hand and ball-contact ranges here.
 CONTACT_RULES = {
-    "hands_above_head_torso_lengths": {"min": 0.0, "max": 0.80},
+    "hands_above_head_torso_lengths": {"min": 0.0, "max": 0.70},
     "contact_in_front_torso_lengths": {"min": 0.10, "max": 0.50},
 }
 
 ELBOW_RULES = {
-    "elbow_angle_deg": {"min": 90, "max": 130},
+    "elbow_angle_deg": {"min": 90, "max": 167},
     "elbow_above_shoulder_torso_lengths": {"min": 0.0, "max": None},
     "follow_through_hands_up_torso_lengths": {"min": 0.0, "max": None},
 }
 
 BODY_RULES = {
     "knee_bend_deg": {"min": 70, "max": 170},
-    "lead_knee_forward_torso_lengths": {"min": 0.05, "max": None},
-    "torso_lean_deg": {"min": -5, "max": 15},
+    "lead_knee_forward_torso_lengths": {"min": 0.07, "max": None},
+    "torso_lean_deg": {"min": -6, "max": 15},
+}
+
+# Back set to the opposite: leaning back is good, leaning forward is not.
+# Positive = forward, negative = back.
+BACK_SET_TORSO_LEAN = {"min": -15, "max": 6}
+
+# Feet: 1.0 = both feet point straight at the target, 0 = at the camera, -1 = backwards.
+FEET_RULES = {
+    "feet_toward_target": {"min": 0.5, "max": None},
 }
 
 KNEE_LOOKBACK_SECONDS = 0.5

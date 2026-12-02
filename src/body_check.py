@@ -1,6 +1,6 @@
 import math
 
-from rules import BODY_RULES, KNEE_LOOKBACK_SECONDS, LEAD_KNEE_FRAMES
+from rules import BODY_RULES, BACK_SET_TORSO_LEAN, KNEE_LOOKBACK_SECONDS, LEAD_KNEE_FRAMES
 from contact_check import bodies_by_frame, facing_direction, midpoint, torso_length
 from elbow_check import angle, average, visible_point
 
@@ -35,14 +35,23 @@ CHECK_INFO = {
     },
 }
 
+BACK_SET_TIPS = {
+    "pass": "Nice lean back for the back set.",
+    "low": "Too far back; stay a bit more upright so you keep control.",
+    "high": "For a back set, lean back a little and push the ball behind you.",
+}
+
 NOT_MEASURED_TIP = "Film from the side with your whole body in view, including your feet."
 
 
-def make_check(rule_name, value, missing_tip=NOT_MEASURED_TIP, **words):
+def make_check(rule_name, value, missing_tip=NOT_MEASURED_TIP, limits=None, tips=None,
+               **words):
     info = {k: v.format(**words) if isinstance(v, str) else v
             for k, v in CHECK_INFO[rule_name].items()}
-    low = BODY_RULES[rule_name]["min"]
-    high = BODY_RULES[rule_name]["max"]
+    info.update(tips or {})
+    limits = limits or BODY_RULES[rule_name]
+    low = limits["min"]
+    high = limits["max"]
 
     if value is None:
         passed, tip = None, missing_tip
@@ -93,7 +102,7 @@ def lead_knee_forward(by_frame, bodies, contact_frame, lead):
     return average(values)
 
 
-def check_body(rows, contact_frame, fps=30, lead=None, torso_frame=None):
+def check_body(rows, contact_frame, fps=30, lead=None, torso_frame=None, back_set=False):
     by_frame = {int(r["frame"]): r for r in rows}
     bodies = bodies_by_frame(rows)
 
@@ -120,5 +129,7 @@ def check_body(rows, contact_frame, fps=30, lead=None, torso_frame=None):
     return [
         make_check("knee_bend_deg", knee_bend),
         lead_check,
-        make_check("torso_lean_deg", lean),
+        make_check("torso_lean_deg", lean,
+                   limits=BACK_SET_TORSO_LEAN if back_set else None,
+                   tips=BACK_SET_TIPS if back_set else None),
     ]

@@ -2,6 +2,7 @@
 import base64
 import os
 import tempfile
+import traceback
 from html import escape
 
 import streamlit as st
@@ -652,7 +653,7 @@ with st.container(key="workspace"):
             [
                 "High / Outside",
                 "Quick / Middle",
-                "Back set",
+                "Back set / Opposite",
                 "Shoot / Fast",
                 "Pipe / Back-row",
                 "Other"
@@ -669,23 +670,6 @@ with st.container(key="workspace"):
                 placeholder="Enter your set type",
                 max_chars=80
             )
-
-    with col4:
-        set_direction = st.selectbox(
-            "Setting direction",
-            [
-                "Left",
-                "Right",
-                "Straight ahead",
-                "Not sure"
-            ],
-            index=None,
-            placeholder="Choose a direction",
-            help=(
-                "Direction relative to the player, "
-                "not the camera."
-            )
-        )
 
     st.divider()
 
@@ -797,11 +781,6 @@ with st.container(key="workspace"):
                 "Please enter your set type."
             )
 
-        elif not set_direction:
-            st.warning(
-                "Please select your setting direction."
-            )
-
         else:
 
             # Save input metadata for future analysis
@@ -813,7 +792,6 @@ with st.container(key="workspace"):
                     if set_type == "Other"
                     else set_type
                 ),
-                "set_direction": set_direction,
                 "video_name": uploaded_video.name
             }
 
@@ -830,9 +808,34 @@ with st.container(key="workspace"):
                 with st.spinner("Analyzing your set. This takes about a minute..."):
                     lead = {"Right": "right", "Left": "left"}.get(lead_leg) or {
                         "Right-handed": "right", "Left-handed": "left"}.get(dominant_hand)
-                    result = analyze_video(video_path, lead=lead)
+                    back_set = set_type == "Back set / Opposite"
+                    result = analyze_video(video_path, lead=lead, back_set=back_set)
             except ValueError as error:
+                # Our own messages, already written for the player.
                 st.error(str(error))
+                result = None
+            except FileNotFoundError as error:
+                st.error(
+                    "A file the analysis needs is missing. Make sure "
+                    "models/pose_landmarker_full.task is in the project folder."
+                )
+                with st.expander("Technical error details"):
+                    st.code(f"{type(error).__name__}: {error}")
+                result = None
+            except MemoryError:
+                st.error(
+                    "This video is too large to analyze. Try a shorter clip "
+                    "(under 15 seconds) or a lower resolution."
+                )
+                result = None
+            except Exception as error:
+                st.error(
+                    "Something went wrong while analyzing this video. Try a "
+                    "shorter .mp4 or .mov clip filmed from the side with your "
+                    "whole body in view."
+                )
+                with st.expander("Technical error details"):
+                    st.code(traceback.format_exc())
                 result = None
             finally:
                 os.remove(video_path)
@@ -848,8 +851,7 @@ with st.container(key="workspace"):
                 dominant_hand,
                 lead_leg,
                 set_type,
-                custom_set,
-                set_direction
+                custom_set
             )
 
     # ---------------------------------------------
@@ -862,8 +864,7 @@ with st.container(key="workspace"):
         dominant_hand,
         lead_leg,
         set_type,
-        custom_set,
-        set_direction
+        custom_set
     )
 
     with feedback_placeholder.container():

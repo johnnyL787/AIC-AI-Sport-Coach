@@ -12,6 +12,7 @@ from ball_tracking import track_video
 from contact_check import analyze_contact, load_rows, bodies_by_frame, contact_box
 from elbow_check import check_elbows, check_follow_through, visible_point
 from body_check import check_body
+from feet_check import check_feet
 
 
 WEIGHTS = {
@@ -20,6 +21,7 @@ WEIGHTS = {
     "knees": 20,
     "torso": 15,
     "follow_through": 10,
+    "feet": 10,
 }
 
 CATEGORY_NAMES = {
@@ -28,6 +30,7 @@ CATEGORY_NAMES = {
     "knees": "Knees",
     "torso": "Torso",
     "follow_through": "Follow-through",
+    "feet": "Feet",
 }
 
 
@@ -99,6 +102,24 @@ def phase_of(frame, contact, release):
     return "FOLLOW-THROUGH"
 
 
+# Colors are BGR. MediaPipe numbers the player's left side odd and right side even.
+RIGHT_COLOR = (0, 140, 255)   # orange
+LEFT_COLOR = (255, 150, 30)   # blue
+MIDDLE_COLOR = (255, 255, 255)
+LEFT_KNEE, RIGHT_KNEE = 25, 26
+
+
+def side_color(*idx):
+    """Orange for the right side, blue for the left, white for face and torso."""
+    if any(i <= 10 for i in idx):
+        return MIDDLE_COLOR
+    if all(i % 2 == 0 for i in idx):
+        return RIGHT_COLOR
+    if all(i % 2 == 1 for i in idx):
+        return LEFT_COLOR
+    return MIDDLE_COLOR
+
+
 def draw_landmarks(frame, row):
     points = {}
     for name, idx in TRACKED_JOINTS:
@@ -107,9 +128,16 @@ def draw_landmarks(frame, row):
             points[idx] = (int(p[0]), int(p[1]))
     for a, b in SKELETON:
         if a in points and b in points:
-            cv2.line(frame, points[a], points[b], (255, 255, 255), 3)
-    for p in points.values():
-        cv2.circle(frame, p, 6, (0, 99, 255), -1)
+            cv2.line(frame, points[a], points[b], side_color(a, b), 3)
+    for idx, p in points.items():
+        cv2.circle(frame, p, 6, side_color(idx), -1)
+    for idx, label in ((RIGHT_KNEE, "R"), (LEFT_KNEE, "L")):
+        if idx in points:
+            x, y = points[idx]
+            cv2.putText(frame, label, (x + 10, y - 10), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.9, (20, 18, 11), 5, cv2.LINE_AA)
+            cv2.putText(frame, label, (x + 10, y - 10), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.9, side_color(idx), 2, cv2.LINE_AA)
 
 
 def even_size(width, height):
@@ -201,7 +229,7 @@ def main_tip(checks, categories):
     return next(c["tip"] for c in checks if c["category"] == category and c["passed"] is False)
 
 
-def analyze_video(video_path, out_dir=None, lead=None):
+def analyze_video(video_path, out_dir=None, lead=None, back_set=False):
     out_dir = out_dir or tempfile.mkdtemp(prefix="coach_")
     name = os.path.splitext(os.path.basename(video_path))[0]
     csv_path = os.path.join(out_dir, f"{name}_landmarks.csv")
@@ -221,7 +249,9 @@ def analyze_video(video_path, out_dir=None, lead=None):
     rows = load_rows(csv_path)
     checks += check_elbows(rows, contact["contact_frame"], contact["release_frame"])
     checks += check_body(rows, contact["contact_frame"], contact["video"]["fps"], lead,
-                         contact["torso_frame"])
+                         contact["torso_frame"], back_set)
+    checks.append(check_feet(rows, balls, contact["contact_frame"],
+                             contact["release_frame"], contact["video"]["fps"], back_set))
     checks.append(check_follow_through(rows, contact["contact_frame"],
                                        contact["release_frame"], contact["video"]["fps"]))
 
